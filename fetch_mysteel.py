@@ -47,8 +47,11 @@ RANGES = {
     "废铜": (20.0, 120.0),
     "废铝": (8.0, 35.0),
 }
-# 与站内现价偏差超过这个比例就跳过，避免把解析错的数字写进线上
+# 与站内现价偏差超过这个比例时，不直接丢弃，而是用「市场自身涨跌」交叉验证：
+# 多个地区同向变动说明是真实行情（如废铝五连跌累计 -10%），放行并告警；
+# 只有既大幅偏离站内价、市场涨跌又近乎为零时才疑似解析错误，跳过。
 MAX_DRIFT = 0.10
+MIN_AGREEMENT = 0.6   # 至少 60% 地区同向变动，才认作真实行情
 # 只要最近几天内的报价（首页偶尔残留几个月前的旧行）
 FRESH_DAYS = 5
 
@@ -169,8 +172,20 @@ def main():
             continue
         old = (cats.get(cat) or {}).get(item)
         if isinstance(old, (int, float)) and old > 0 and abs(base - old) / old > MAX_DRIFT:
-            print(f"[SKIP] {cat}/{item}: {old} -> {base} 偏差 {(base-old)/old*100:+.1f}% 超过阈值")
-            continue
+            # 交叉验证：看多数地区的涨跌方向是否与偏差方向一致。
+            # 例：站内 20.0 → 市场 17.95（-10%），若多数地区当日 change 为负，
+            # 说明市场确实在跌，这是真实行情而非解析错误，应当放行。
+            changes = [r.get("change") or 0 for r in rows]
+            direction = 1 if base > old else -1
+            agree = sum(1 for c in changes if c * direction > 0)
+            ratio = agree / len(changes) if changes else 0
+            if ratio >= MIN_AGREEMENT:
+                print(f"[WARN] {cat}/{item}: {old} -> {base} 偏差 {(base-old)/old*100:+.1f}% 超阈值，"
+                      f"但 {agree}/{len(changes)} 个地区同向变动，判定为真实行情，放行")
+            else:
+                print(f"[SKIP] {cat}/{item}: {old} -> {base} 偏差 {(base-old)/old*100:+.1f}% 超阈值，"
+                      f"且仅 {agree}/{len(changes)} 个地区同向，疑似解析错误")
+                continue
 
         # 上一期价 = 现价 - 涨跌。用各地区的中位数，避免单个地区异常值带偏。
         bases = [r["price"] - (r["change"] or 0) for r in rows]
